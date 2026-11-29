@@ -4,10 +4,14 @@ name: Release
 # `boilersync` package (prebuilt wheels for macOS, Linux and Windows plus an
 # sdist), tags the commit and creates a GitHub release with the wheels.
 #
-# Versioning: the next version is the newest `vX.Y.Z` tag with its patch
+# Versioning: the next version is the newest stable `vX.Y.Z` tag with its patch
 # bumped, or the version in Cargo.toml when that is higher. Bumping Cargo.toml
 # therefore makes the next release a minor or major; otherwise releases are
-# automatic patches. A commit that is already tagged is never published again.
+# automatic patches. A pre-release version in Cargo.toml (e.g. `4.0.0-beta.1`)
+# releases that version, then `-beta.2`, `-beta.3`, ... on later pushes, until
+# Cargo.toml is set to the stable version. maturin publishes pre-releases to PyPI
+# as `4.0.0b1`, which pip and uv skip unless asked for pre-releases. A commit that
+# is already tagged is never published again.
 #
 # Publishing uses PyPI trusted publishing (OIDC) for this repository and
 # workflow. A `PYPI_API_TOKEN` repository secret is used instead when present.
@@ -48,14 +52,27 @@ jobs:
             exit 0
           fi
           cargo_version="$(perl -ne 'print $1 and exit if /^version = "([^"]+)"/' Cargo.toml)"
-          latest="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1)"
-          if [[ -n "$latest" ]]; then
-            IFS=. read -r major minor patch <<< "${latest#v}"
-            next="${major}.${minor}.$((patch + 1))"
+          if [[ "$cargo_version" == *-* ]]; then
+            # Pre-release in Cargo.toml (e.g. 4.0.0-beta.1): release it as is, or
+            # the next number in that series when it is already tagged.
+            base="${cargo_version%%-*}"
+            series="${cargo_version#*-}"; series="${series%.*}"
+            latest="$(git tag --list "v${base}-${series}.[0-9]*" --sort=-v:refname | head -n 1)"
+            if [[ -n "$latest" ]]; then
+              next="${base}-${series}.$(( ${latest##*.} + 1 ))"
+            else
+              next="$cargo_version"
+            fi
           else
-            next="$cargo_version"
+            latest="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | grep -v -- - | head -n 1 || true)"
+            if [[ -n "$latest" ]]; then
+              IFS=. read -r major minor patch <<< "${latest#v}"
+              next="${major}.${minor}.$((patch + 1))"
+            else
+              next="$cargo_version"
+            fi
           fi
-          # A Cargo.toml version above the next patch wins (minor/major bump).
+          # A Cargo.toml version above the computed next version wins.
           version="$(printf '%s\n%s\n' "$next" "$cargo_version" | sort -V | tail -n 1)"
           echo "Releasing $version (latest tag: ${latest:-none}, Cargo.toml: $cargo_version)"
           {
