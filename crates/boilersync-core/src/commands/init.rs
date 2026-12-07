@@ -267,6 +267,12 @@ pub fn init(paths: &Paths, template_ref: &str, target_dir: &Path, options: &Init
     if let Some(parent_dir) = &parent_dir {
         add_child_to_parent(target_dir, &parent_dir.join(METADATA_FILENAME))?;
         log::info!("📎 Registered as child project in parent: {}", parent_dir.display());
+        // A child with a repository of its own cannot be part of the parent's
+        // history; keep it out of the parent's untracked files too, so the
+        // parent stays clean for its own commits and pulls.
+        if target_dir.join(".git").exists() {
+            crate::git::exclude_locally(parent_dir, target_dir)?;
+        }
     }
 
     if options.monorepo {

@@ -131,7 +131,11 @@ fn init_commits_after_hooks_and_children_so_the_project_starts_clean() {
     assert!(committed.contains("CLAUDE.md"), "{committed}");
     assert!(committed.contains(".boilersync"), "{committed}");
     assert!(!committed.contains("160000"), "nested repo is not a gitlink: {committed}");
-    assert!(read(&target.join(".gitignore")).lines().any(|l| l == "/nested/"), "nested repo is ignored by the parent");
+    assert!(!target.join(".gitignore").exists(), "the template's content is left alone");
+    assert!(
+        read(&target.join(".git/info/exclude")).lines().any(|l| l == "/nested/"),
+        "nested repo is excluded locally by the parent"
+    );
     assert_eq!(git(&target.join("nested"), &["status", "--porcelain"]), "");
     let data = read_json(&target.join(".boilersync"));
     assert_eq!(data["children"], json!(["nested"]));

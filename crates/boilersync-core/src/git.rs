@@ -57,6 +57,42 @@ pub fn commit_all(dir: &Path, message: &str) -> Result<()> {
     Ok(())
 }
 
+/// Add `path` (a directory inside the repository at `repo_dir`) to the
+/// repository's local exclude file (`.git/info/exclude`). Used for child
+/// projects that are git repositories of their own: the parent can neither
+/// track them nor should it show them as untracked, and a local exclude, unlike
+/// a `.gitignore` line, is not project content that template pulls overwrite
+/// or `diff` reports. No-op when `repo_dir` is not a repository root.
+pub fn exclude_locally(repo_dir: &Path, path: &Path) -> Result<()> {
+    if !repo_dir.join(".git").exists() {
+        return Ok(());
+    }
+    let Ok(relative) = path.strip_prefix(repo_dir) else {
+        return Ok(());
+    };
+    let line = format!("/{}/", crate::fsx::posix(relative));
+    let exclude_file = PathBuf::from(git(repo_dir, &["rev-parse", "--git-path", "info/exclude"])?);
+    let exclude_file = if exclude_file.is_absolute() { exclude_file } else { repo_dir.join(exclude_file) };
+    let existing = match std::fs::read_to_string(&exclude_file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(Error::io(&exclude_file, e)),
+    };
+    if existing.lines().any(|l| l == line) {
+        return Ok(());
+    }
+    if let Some(parent) = exclude_file.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+    }
+    let mut text = existing;
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&line);
+    text.push('\n');
+    std::fs::write(&exclude_file, text).map_err(|e| Error::io(&exclude_file, e))
+}
+
 /// HEAD commit hash of the repository at `repo_dir`.
 pub fn head_commit(repo_dir: &Path) -> Result<String> {
     git(repo_dir, &["rev-parse", "HEAD"])

@@ -180,13 +180,13 @@ If automatic lookup fails, the variable remains missing. Interactive init prompt
   - `variables` (optional): object of variables passed to child init
   - `name_snake` (optional): child project name override
   - `name_pretty` (optional): child pretty name override
-- A child that becomes a git repository of its own (its chain does not set `skip_git`) is added to the parent's `.gitignore` and left out of the parent's initial commit; the parent tracks it through `.boilersync` only.
+- A child that becomes a git repository of its own (its chain does not set `skip_git`) is excluded through the parent's local git excludes (`.git/info/exclude`) and left out of the parent's initial commit; the parent tracks it through `.boilersync` only.
 
 ### `hooks`
 
 - Type: object with optional `pre_init` and `post_init` lists.
 - Purpose: Run shell commands before/after init.
-- Order during `init`: the template chain is rendered and the project's git repository is initialized (unless `skip_git`), then `pre_init` hooks, `github` repository creation, `children`, `post_init` hooks, and finally the initial commit, which therefore includes everything the hooks and children produced. Child projects that are git repositories of their own are left out of the parent's commit.
+- Order during `init`: the template chain is rendered and the project's git repository is initialized (unless `skip_git`), then `pre_init` hooks, `github` repository creation, `children`, `post_init` hooks, and finally the initial commit, which therefore includes everything the hooks and children produced (nested child repositories excepted, see `children`).
 - Hook step keys:
   - `id` (optional): identifier for logs
   - `run` (required): shell command
