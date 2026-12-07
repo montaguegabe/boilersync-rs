@@ -41,14 +41,46 @@ pub fn normalize_to_snake(name: &str) -> String {
     snake
 }
 
+/// True for a usable snake_case project name: lowercase letters, digits and
+/// underscores, not starting with a digit. Every other naming convention
+/// (`$${name_kebab}`, `$${NAME_PASCAL}`, package and crate names) is derived
+/// from it, so anything else produces broken projects.
+pub fn is_valid_snake_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_lowercase() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// Reduce arbitrary text to a valid snake_case name: runs of other characters
+/// become one underscore, a leading digit gets an underscore in front.
+fn sanitize_snake(text: &str) -> String {
+    let mut snake = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            snake.push(c);
+        } else if !snake.ends_with('_') {
+            snake.push('_');
+        }
+    }
+    let snake = snake.trim_matches('_').to_string();
+    if snake.starts_with(|c: char| c.is_ascii_digit()) {
+        return format!("_{snake}");
+    }
+    snake
+}
+
 /// Infer a project name from a directory name, dropping a `-workspace` /
-/// `_workspace` suffix.
+/// `_workspace` suffix. The result is always a valid snake_case name.
 pub fn default_project_snake_from_directory_name(directory_name: &str) -> String {
-    let snake = normalize_to_snake(directory_name);
-    match snake.strip_suffix("_workspace") {
+    let snake = sanitize_snake(&normalize_to_snake(directory_name));
+    let snake = match snake.strip_suffix("_workspace") {
         Some(stem) if !stem.is_empty() => stem.to_string(),
         _ => snake,
-    }
+    };
+    if snake.is_empty() { "project".to_string() } else { snake }
 }
 
 pub fn snake_to_pascal(snake: &str) -> String {
@@ -98,6 +130,20 @@ mod tests {
         assert_eq!(default_project_snake_from_directory_name("woo-score-workspace"), "woo_score");
         assert_eq!(default_project_snake_from_directory_name("woo-score"), "woo_score");
         assert_eq!(default_project_snake_from_directory_name("workspace"), "workspace");
+    }
+
+    #[test]
+    fn directory_names_are_sanitized_to_valid_snake_names() {
+        assert_eq!(default_project_snake_from_directory_name("My Tool.v2"), "my_tool_v2");
+        assert_eq!(default_project_snake_from_directory_name("my.tool"), "my_tool");
+        assert_eq!(default_project_snake_from_directory_name("2fast"), "_2fast");
+        assert_eq!(default_project_snake_from_directory_name("---"), "project");
+        for name in ["my_tool", "tool2", "_private", "a"] {
+            assert!(is_valid_snake_name(name), "{name}");
+        }
+        for name in ["", "My_Tool", "my-tool", "my tool", "2tool", "my.tool", "tool!"] {
+            assert!(!is_valid_snake_name(name), "{name}");
+        }
     }
 
     #[test]

@@ -11,7 +11,7 @@ use crate::git;
 use crate::inheritance::get_template_inheritance_chain;
 use crate::interpolation::InterpolationContext;
 use crate::jinja::Context;
-use crate::names::{default_project_snake_from_directory_name, snake_to_pretty};
+use crate::names::{default_project_snake_from_directory_name, is_valid_snake_name, snake_to_pretty};
 use crate::paths::{METADATA_FILENAME, Paths, children_from_boilersync};
 use crate::project_metadata::{load_project_metadata, write_project_metadata};
 use crate::prompt::prompt_or_default;
@@ -100,6 +100,15 @@ pub fn pull_children(paths: &Paths, boilersync_path: &Path, include_starter: boo
     Ok(())
 }
 
+fn validate_snake_name(name: String) -> Result<String> {
+    if is_valid_snake_name(&name) {
+        return Ok(name);
+    }
+    Err(Error::Invalid(format!(
+        "name_snake must be snake_case (lowercase letters, digits and underscores, not starting with a digit), got '{name}'. The other naming conventions ($${{name_kebab}}, $${{NAME_PASCAL}}, ...) are derived from it."
+    )))
+}
+
 struct ResolvedNames {
     variables: Context,
     snake: String,
@@ -120,13 +129,18 @@ fn resolve_name_variables(
     let mut variables = collected_variables.cloned().unwrap_or_default();
     let dir_name = target_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
 
-    let snake = match non_empty(variables.get("name_snake")).or_else(|| stored_name_snake.map(str::to_string)) {
-        Some(value) => value,
-        None => prompt_or_default(
-            "Enter value for 'name_snake'",
-            &default_project_snake_from_directory_name(&dir_name),
-            no_input,
-        )?,
+    // A name recorded in .boilersync is trusted as is; a new one (from --var,
+    // a parent template or the prompt) must be a real snake_case name.
+    let snake = match non_empty(variables.get("name_snake")) {
+        Some(value) => validate_snake_name(value)?,
+        None => match stored_name_snake {
+            Some(stored) => stored.to_string(),
+            None => validate_snake_name(prompt_or_default(
+                "Enter value for 'name_snake'",
+                &default_project_snake_from_directory_name(&dir_name),
+                no_input,
+            )?)?,
+        },
     };
     let pretty = match non_empty(variables.get("name_pretty")).or_else(|| stored_name_pretty.map(str::to_string)) {
         Some(value) => value,

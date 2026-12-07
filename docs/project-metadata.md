@@ -37,7 +37,7 @@ Boilersync writes this file as indented JSON with a trailing newline.
 ### `name_snake` (required)
 
 - Type: `string`
-- Purpose: project identifier used for interpolation (`$${name_snake}`).
+- Purpose: project identifier used for interpolation (`$${name_snake}`). Must be snake_case: lowercase letters, digits and underscores, not starting with a digit. `init` derives the default from the directory name (sanitized) and rejects anything else, since every other naming convention is derived from it.
 - Notes: callers now pass this through the normal template variable interface (for example `--var name_snake=my_service`).
 
 ### `name_pretty` (required)

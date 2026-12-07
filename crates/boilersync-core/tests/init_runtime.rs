@@ -171,6 +171,26 @@ fn files_ignored_by_the_template_repository_are_never_rendered() {
 }
 
 #[test]
+fn init_rejects_names_that_are_not_snake_case() {
+    let fx = fixture();
+    fx.write_template("plain", &[("README.md", "x")], Some(json!({"skip_git": true})));
+    let target = fx.root.join("Bad Name!");
+    std::fs::create_dir_all(&target).unwrap();
+    let options = InitOptions {
+        template_variables: Some(context(json!({"name_snake": "Bad Name!"}))),
+        no_input: true,
+        ..InitOptions::new()
+    };
+    match init(&fx.paths(&target), &fx.template_ref("plain"), &target, &options) {
+        Err(Error::Invalid(message)) => assert!(message.contains("snake_case"), "{message}"),
+        other => panic!("expected invalid error, got {other:?}"),
+    }
+    // Without an explicit name the directory name is sanitized instead.
+    fx.init_project("plain", &target, json!({}));
+    assert_eq!(read_json(&target.join(".boilersync"))["name_snake"], "bad_name");
+}
+
+#[test]
 fn conditional_children_and_hooks_are_skipped_when_false() {
     let fx = fixture();
     fx.write_template(
