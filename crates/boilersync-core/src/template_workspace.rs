@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
+use crate::file_ignores::TemplateEntryFilter;
 use crate::fsx;
 use crate::interpolation::InterpolationContext;
 use crate::jinja::Context;
@@ -70,8 +71,12 @@ fn copy_item_raw(
     dst: &Path,
     target_dir: &Path,
     template_source: &TemplateSource,
+    filter: &TemplateEntryFilter,
     ownership_map: &mut OwnershipMap,
 ) -> Result<()> {
+    if filter.excludes(src) {
+        return Ok(());
+    }
     if src.is_file() {
         if src.file_name().is_some_and(|name| name == TEMPLATE_CONFIG_FILENAME) {
             return Ok(());
@@ -84,7 +89,7 @@ fn copy_item_raw(
         std::fs::create_dir_all(dst).map_err(|e| Error::io(dst, e))?;
         for child in fsx::sorted_entries(src)? {
             let name = child.file_name().map(PathBuf::from).unwrap_or_default();
-            copy_item_raw(&child, &dst.join(name), target_dir, template_source, ownership_map)?;
+            copy_item_raw(&child, &dst.join(name), target_dir, template_source, filter, ownership_map)?;
         }
     }
     Ok(())
@@ -98,9 +103,10 @@ pub fn copy_template_chain_without_interpolation(
 ) -> Result<OwnershipMap> {
     let mut ownership_map = OwnershipMap::new();
     for template_source in inheritance_chain {
+        let filter = TemplateEntryFilter::for_template(&template_source.template_dir);
         for item in fsx::sorted_entries(&template_source.template_dir)? {
             let name = item.file_name().map(PathBuf::from).unwrap_or_default();
-            copy_item_raw(&item, &target_dir.join(name), target_dir, template_source, &mut ownership_map)?;
+            copy_item_raw(&item, &target_dir.join(name), target_dir, template_source, &filter, &mut ownership_map)?;
         }
     }
     Ok(ownership_map)

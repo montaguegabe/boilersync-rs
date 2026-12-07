@@ -81,6 +81,55 @@ pub fn git_visible_files(root_dir: &Path) -> Option<Vec<PathBuf>> {
     Some(paths)
 }
 
+/// Files and directories under `dir` that git ignores, as absolute paths;
+/// empty outside a git working tree. Template sources are git checkouts, and
+/// a file the template repository itself refuses to track (an `.env` with
+/// credentials, editor state) must never be rendered into a project.
+pub fn git_ignored_paths(dir: &Path) -> HashSet<PathBuf> {
+    let mut ignored = HashSet::new();
+    if !git::is_inside_work_tree(dir) {
+        return ignored;
+    }
+    // `--directory` collapses a wholly ignored directory into one entry with
+    // a trailing slash, so the directory itself is skipped rather than
+    // recreated empty.
+    let args = ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--", "."];
+    let Ok(output) = git::git_output(dir, &args) else {
+        return ignored;
+    };
+    if !output.status.success() {
+        return ignored;
+    }
+    for raw in output.stdout.split(|byte| *byte == 0) {
+        let entry = String::from_utf8_lossy(raw);
+        let entry = entry.trim_end_matches('/');
+        if !entry.is_empty() && entry != "." {
+            ignored.insert(dir.join(entry));
+        }
+    }
+    ignored
+}
+
+/// Finder metadata that macOS drops into any browsed directory.
+pub const FINDER_METADATA_FILENAME: &str = ".DS_Store";
+
+/// Which entries of a template directory take part in rendering and scans.
+pub struct TemplateEntryFilter {
+    ignored: HashSet<PathBuf>,
+}
+
+impl TemplateEntryFilter {
+    pub fn for_template(template_dir: &Path) -> Self {
+        Self { ignored: git_ignored_paths(template_dir) }
+    }
+
+    /// True for entries that are never part of a template: files its source
+    /// repository ignores and Finder metadata.
+    pub fn excludes(&self, path: &Path) -> bool {
+        path.file_name().is_some_and(|name| name == FINDER_METADATA_FILENAME) || self.ignored.contains(path)
+    }
+}
+
 fn walk(dir: &Path, root_dir: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
     for entry in fsx::sorted_entries(dir)? {
         let relative = entry.strip_prefix(root_dir).unwrap_or(&entry).to_path_buf();

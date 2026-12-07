@@ -8,6 +8,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::error::{Error, Result};
+use crate::file_ignores::TemplateEntryFilter;
 use crate::fsx;
 use crate::interpolation::InterpolationContext;
 use crate::jinja::{Context, py_str, render_file_in_place, render_value, undeclared_variables};
@@ -75,12 +76,21 @@ pub fn extract_variables_from_template_path(path: &Path) -> HashSet<String> {
     variables
 }
 
-fn scan_item(path: &Path, source_dir: &Path, exclude_starter: bool, variables: &mut HashSet<String>) -> Result<()> {
+fn scan_item(
+    path: &Path,
+    source_dir: &Path,
+    filter: &TemplateEntryFilter,
+    exclude_starter: bool,
+    variables: &mut HashSet<String>,
+) -> Result<()> {
+    if filter.excludes(path) {
+        return Ok(());
+    }
     let relative = path.strip_prefix(source_dir).unwrap_or(path);
     variables.extend(extract_variables_from_template_path(relative));
     if path.is_dir() {
         for child in fsx::sorted_entries(path)? {
-            scan_item(&child, source_dir, exclude_starter, variables)?;
+            scan_item(&child, source_dir, filter, exclude_starter, variables)?;
         }
     } else if path.is_file() && !(exclude_starter && is_starter_file(path)) {
         // Binary files (not UTF-8) are skipped.
@@ -93,10 +103,12 @@ fn scan_item(path: &Path, source_dir: &Path, exclude_starter: bool, variables: &
 
 /// Every variable the template reads, from path placeholders and file content.
 /// With `exclude_starter`, starter files contribute only path placeholders.
+/// Files the template repository ignores are not part of the template.
 pub fn scan_template_for_variables(source_dir: &Path, exclude_starter: bool) -> Result<HashSet<String>> {
+    let filter = TemplateEntryFilter::for_template(source_dir);
     let mut variables = HashSet::new();
     for item in fsx::sorted_entries(source_dir)? {
-        scan_item(&item, source_dir, exclude_starter, &mut variables)?;
+        scan_item(&item, source_dir, &filter, exclude_starter, &mut variables)?;
     }
     Ok(variables)
 }
@@ -133,9 +145,13 @@ fn process_item(
     src: &Path,
     dst: &Path,
     context: &Context,
+    filter: &TemplateEntryFilter,
     exclude_starter: bool,
     on_file_copied: &mut Option<OnFileCopied<'_>>,
 ) -> Result<()> {
+    if filter.excludes(src) {
+        return Ok(());
+    }
     let dst_name = dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let dst_parent = dst.parent().map(Path::to_path_buf).unwrap_or_default();
     if src.is_file() {
@@ -157,14 +173,15 @@ fn process_item(
         std::fs::create_dir_all(&final_dst).map_err(|e| Error::io(&final_dst, e))?;
         for child in fsx::sorted_entries(src)? {
             let child_name = child.file_name().map(PathBuf::from).unwrap_or_default();
-            process_item(&child, &final_dst.join(child_name), context, exclude_starter, on_file_copied)?;
+            process_item(&child, &final_dst.join(child_name), context, filter, exclude_starter, on_file_copied)?;
         }
     }
     Ok(())
 }
 
 /// Copy a template directory into `target_dir`, interpolating path names and
-/// rendering file content.
+/// rendering file content. Files the template repository ignores (and
+/// `.DS_Store`) are never copied.
 pub fn copy_and_process_template(
     source_dir: &Path,
     target_dir: &Path,
@@ -172,9 +189,10 @@ pub fn copy_and_process_template(
     exclude_starter: bool,
     mut on_file_copied: Option<OnFileCopied<'_>>,
 ) -> Result<()> {
+    let filter = TemplateEntryFilter::for_template(source_dir);
     for item in fsx::sorted_entries(source_dir)? {
         let name = item.file_name().map(PathBuf::from).unwrap_or_default();
-        process_item(&item, &target_dir.join(name), context, exclude_starter, &mut on_file_copied)?;
+        process_item(&item, &target_dir.join(name), context, &filter, exclude_starter, &mut on_file_copied)?;
     }
     Ok(())
 }
