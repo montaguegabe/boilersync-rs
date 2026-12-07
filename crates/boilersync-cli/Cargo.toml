@@ -6,13 +6,16 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+readme = "../../README.md"
+keywords = ["template", "scaffolding", "boilerplate", "generator"]
+categories = ["command-line-utilities", "development-tools"]
 
 [[bin]]
 name = "boilersync"
 path = "src/main.rs"
 
 [dependencies]
-boilersync-core = { path = "../boilersync-core" }
+boilersync-core = { path = "../boilersync-core", version = "2.0.0" }
 clap.workspace = true
 log.workspace = true
 serde_json.workspace = true
