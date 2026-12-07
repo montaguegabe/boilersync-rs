@@ -13,6 +13,8 @@ Boilersync templates must include a `template.json` file at the template root.
 
 Unknown keys are ignored by current CLI commands.
 
+Every file in the template directory is rendered except `template.json` itself, files the template source repository ignores (its `.gitignore` rules, so an untracked `.env` in a template checkout never reaches a project) and `.DS_Store`.
+
 ## Full Example
 
 ```json
@@ -127,6 +129,8 @@ When used from `acme/templates#cli`, this resolves to `acme/templates#pip-packag
 
 ### `defaults`
 
+A variable with a `defaults` entry is never prompted for, so `templates details` reports it as optional with that default.
+
 - Type: object keyed by interpolation variable name.
 - Purpose: Provide template-owned defaults before missing-variable collection.
 - Values: Scalars, arrays, and objects. String values support `$${...}` interpolation.
@@ -176,11 +180,13 @@ If automatic lookup fails, the variable remains missing. Interactive init prompt
   - `variables` (optional): object of variables passed to child init
   - `name_snake` (optional): child project name override
   - `name_pretty` (optional): child pretty name override
+- A child that becomes a git repository of its own (its chain does not set `skip_git`) is added to the parent's `.gitignore` and left out of the parent's initial commit; the parent tracks it through `.boilersync` only.
 
 ### `hooks`
 
 - Type: object with optional `pre_init` and `post_init` lists.
 - Purpose: Run shell commands before/after init.
+- Order during `init`: the template chain is rendered and the project's git repository is initialized (unless `skip_git`), then `pre_init` hooks, `github` repository creation, `children`, `post_init` hooks, and finally the initial commit, which therefore includes everything the hooks and children produced. Child projects that are git repositories of their own are left out of the parent's commit.
 - Hook step keys:
   - `id` (optional): identifier for logs
   - `run` (required): shell command

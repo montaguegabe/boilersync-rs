@@ -412,7 +412,11 @@ fn run_templates(paths: &Paths, command: &TemplatesCommand) -> Result<()> {
                     println!("- none");
                 }
                 for input in inputs {
-                    println!("- {} ({})", input.name, if input.required { "required" } else { "optional" });
+                    let mut notes = vec![if input.required { "required".to_string() } else { "optional".to_string() }];
+                    if let Some(default) = &input.default {
+                        notes.push(format!("default: {default}"));
+                    }
+                    println!("- {} ({})", input.name, notes.join(", "));
                 }
             }
             Ok(())

@@ -95,9 +95,13 @@ fn template_details_report_variables_and_options() {
     fx.write_uncommitted_template("base", &[("README.md.boilersync", "Base $${company_name}\n")], Some(json!({})));
     fx.write_uncommitted_template(
         "service",
-        &[("main.py.boilersync", "tier = '$${service_tier}'\nname = '$${name_snake}'\n"), ("NAME_KEBAB.cfg", "")],
+        &[
+            ("main.py.boilersync", "tier = '$${service_tier}'\nname = '$${name_snake}'\n# $${description}\n"),
+            ("NAME_KEBAB.cfg", ""),
+        ],
         Some(json!({
             "extends": "acme/templates#base",
+            "defaults": {"description": "$${name_pretty} service"},
             "variables": {
                 "company_name": {"description": "Company name", "default": "Acme"},
                 "region": {"type": "string", "choices": ["us", "eu"], "default": "us"},
@@ -117,6 +121,9 @@ fn template_details_report_variables_and_options() {
     assert_eq!(variables["company_name"].description, "Company name");
     assert!(variables["service_tier"].required);
     assert_eq!(variables["service_tier"].label, "Service Tier");
+    // A template default means init never prompts for it.
+    assert!(!variables["description"].required);
+    assert_eq!(variables["description"].default, Some(json!("$${name_pretty} service")));
     assert_eq!(variables["region"].choices, Some(vec![json!("us"), json!("eu")]));
     assert_eq!(variables["size"].choices, Some(vec![json!("s"), json!("m")]));
     assert_eq!(variables["retries"].default, Some(json!(3)));

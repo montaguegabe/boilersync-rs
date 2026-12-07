@@ -302,6 +302,20 @@ fn merge_input_metadata(chain: &[TemplateSource], key: &str) -> BTreeMap<String,
     merged
 }
 
+/// `template.json` `defaults` across the chain; a child's value wins.
+fn merge_template_defaults(chain: &[TemplateSource]) -> BTreeMap<String, Value> {
+    let mut merged = BTreeMap::new();
+    for source in chain {
+        let config = get_template_config(&source.template_dir);
+        if let Some(Value::Object(defaults)) = config.get("defaults") {
+            for (name, value) in defaults {
+                merged.insert(name.clone(), value.clone());
+            }
+        }
+    }
+    merged
+}
+
 fn built_in_definition(name: &str) -> Option<(&'static str, &'static str)> {
     match name {
         "name_snake" => Some(("Project Name", "Snake_case project name. Defaults to the target directory name.")),
@@ -324,6 +338,7 @@ pub fn get_template_details(paths: &Paths, template_ref: &str) -> Result<Templat
     }
     let variable_metadata = merge_input_metadata(&chain, "variables");
     let option_metadata = merge_input_metadata(&chain, "options");
+    let chain_defaults = merge_template_defaults(&chain);
     variable_names.insert("name_snake".to_string());
     variable_names.insert("name_pretty".to_string());
 
@@ -347,6 +362,14 @@ pub fn get_template_details(paths: &Paths, template_ref: &str) -> Result<Templat
                 definition.value_type = "string".to_string();
                 definition.required = false;
                 definition.description = description.to_string();
+            }
+            // A `defaults` entry is applied before variables are collected,
+            // so init never asks for the variable: it is optional.
+            if let Some(value) = chain_defaults.get(name) {
+                definition.required = false;
+                if definition.default.is_none() {
+                    definition.default = Some(value.clone());
+                }
             }
             definition
         })
