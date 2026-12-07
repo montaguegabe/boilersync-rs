@@ -13,7 +13,7 @@ use crate::fsx;
 use crate::interpolation::InterpolationContext;
 use crate::jinja::{Context, py_str, render_file_in_place, render_value, undeclared_variables};
 use crate::template_config::get_template_config;
-use crate::variables::collect_missing_variables;
+use crate::variables::{DeclaredTypes, collect_missing_variables};
 
 /// Files named like this hold template metadata and are never copied.
 pub const TEMPLATE_CONFIG_FILENAME: &str = "template.json";
@@ -205,10 +205,11 @@ pub fn process_template_directory(
     target_dir: &Path,
     no_input: bool,
     exclude_starter: bool,
+    declared_types: &DeclaredTypes,
 ) -> Result<()> {
     apply_template_defaults(ctx, template_dir)?;
     let template_variables = scan_template_for_variables(template_dir, exclude_starter)?;
-    collect_missing_variables(ctx, &template_variables, no_input)?;
+    collect_missing_variables(ctx, &template_variables, no_input, declared_types)?;
     let context = ctx.get_context();
     copy_and_process_template(template_dir, target_dir, &context, exclude_starter, None)
 }

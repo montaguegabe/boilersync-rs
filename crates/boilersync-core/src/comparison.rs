@@ -72,6 +72,28 @@ fn changed_paths(repo_dir: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
+/// The changed paths of a comparison: the ones a diff shows, and the
+/// starter-derived ones it hides unless `include_starter` is set.
+#[derive(Debug, Clone, Default)]
+pub struct ChangedPaths {
+    pub shown: Vec<String>,
+    pub hidden_starter: Vec<String>,
+}
+
+pub fn changed_paths_for(comparison: &ComparisonWorkspace, include_starter: bool) -> Result<ChangedPaths> {
+    let mut result = ChangedPaths::default();
+    for path in changed_paths(&comparison.comparison_dir)? {
+        let source =
+            comparison.ownership_map.get(&path).map(|o| o.source_relative_path.as_str()).unwrap_or(path.as_str());
+        if !include_starter && is_starter_source_path(source) {
+            result.hidden_starter.push(path);
+        } else {
+            result.shown.push(path);
+        }
+    }
+    Ok(result)
+}
+
 fn filtered_changed_paths(repo_dir: &Path, ownership_map: &OwnershipMap, include_starter: bool) -> Result<Vec<String>> {
     let paths = changed_paths(repo_dir)?;
     if include_starter {

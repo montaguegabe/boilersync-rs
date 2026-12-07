@@ -17,6 +17,7 @@ use crate::paths::{METADATA_FILENAME, Paths, add_child_to_parent, find_parent_bo
 use crate::project_metadata::load_project_metadata;
 use crate::template_config::get_template_config;
 use crate::template_sources::TemplateSource;
+use crate::variables::{coerce_text_values, declared_input_types};
 
 /// The merged runtime configuration of an inheritance chain.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -221,6 +222,9 @@ pub struct InitOptions {
     pub run_children: bool,
     /// Convert the generated workspace to multi monorepo mode after init.
     pub monorepo: bool,
+    /// `template_variables` and `options` are text from the command line;
+    /// convert them with the templates' declared input types.
+    pub text_values: bool,
 }
 
 impl InitOptions {
@@ -239,11 +243,22 @@ fn string_config(child: &Context, key: &str, index: usize, what: &str) -> Result
 
 /// Initialize a new project from a template (empty directory only).
 pub fn init(paths: &Paths, template_ref: &str, target_dir: &Path, options: &InitOptions) -> Result<()> {
-    let template_variables = merge_contexts(options.collected_variables.as_ref(), options.template_variables.as_ref());
-
     let parent_dir = find_parent_boilersync(target_dir);
     let inheritance_chain = get_template_inheritance_chain(paths, template_ref)?;
     let mut runtime_config = merge_runtime_config(&inheritance_chain)?;
+
+    let mut template_variables =
+        merge_contexts(options.collected_variables.as_ref(), options.template_variables.as_ref());
+    let mut runtime_options = options.options.clone();
+    if options.text_values {
+        if let Some(variables) = &template_variables {
+            template_variables =
+                Some(coerce_text_values(variables, &declared_input_types(&inheritance_chain, "variables"))?);
+        }
+        if let Some(extra) = &runtime_options {
+            runtime_options = Some(coerce_text_values(extra, &declared_input_types(&inheritance_chain, "options"))?);
+        }
+    }
 
     // When the pull creates the project's git repository, the initial commit
     // waits until hooks and child templates have run, so everything they
@@ -296,7 +311,7 @@ pub fn init(paths: &Paths, template_ref: &str, target_dir: &Path, options: &Init
     // project can be pulled on its own later without re-collecting them.
     let parent_variables = ctx.get_collected_variables();
     let mut runtime_context = ctx.get_context();
-    if let Some(extra) = &options.options {
+    if let Some(extra) = &runtime_options {
         for (key, value) in extra {
             runtime_context.insert(key.clone(), value.clone());
         }
@@ -358,11 +373,12 @@ pub fn init(paths: &Paths, template_ref: &str, target_dir: &Path, options: &Init
             let child_options = InitOptions {
                 collected_variables: Some(parent_variables.clone()),
                 template_variables: if child_variables.is_empty() { None } else { Some(child_variables) },
-                options: options.options.clone(),
+                options: runtime_options.clone(),
                 no_input: options.no_input,
                 run_hooks: options.run_hooks,
                 run_children: options.run_children,
                 monorepo: false,
+                text_values: false,
             };
             init(paths, &child_template_ref, &child_target_dir, &child_options)?;
         }

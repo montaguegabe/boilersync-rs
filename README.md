@@ -34,7 +34,7 @@ cargo build --release
 # binary at target/release/boilersync
 ```
 
-`git` must be on your `PATH`. `gh` is used for template-configured GitHub repository creation and to infer `github_user`; GitHub Desktop's `github` command is used by `boilersync push`.
+`git` must be on your `PATH`. `gh` is used for template-configured GitHub repository creation and to infer `github_user`.
 
 ## Quick start
 
@@ -59,8 +59,9 @@ boilersync diff
 # 5) Create a reviewable pull proposal without mutating the project
 boilersync pull-proposal create
 
-# 6) Push committed project changes back into the template source
-boilersync push
+# 6) Push project changes back into the template source checkout
+boilersync push                     # list what differs
+boilersync push --files src/lib.rs  # write chosen files into the template cache
 ```
 
 ## Commands
@@ -74,7 +75,7 @@ boilersync push
 | `boilersync pull-proposal create [--include-starter] [--children] [--workspace-dir DIR] [--json]` | Run the pull in a scratch copy and report the proposed changes |
 | `boilersync pull-proposal apply-file PROPOSAL_DIR PATH` | Copy one proposed file into the project |
 | `boilersync pull-proposal apply-patch PATCH` | Apply selected hunks with `git apply` |
-| `boilersync push [--add-files FILE]...` | Review committed project changes in GitHub Desktop and copy them back to the owning templates |
+| `boilersync push [--files PATH]... [--all] [--include-starter] [--json]` | Compare the reverse-interpolated project with the raw template chain; without a selection list the candidates, otherwise write the chosen files into the owning template checkouts (uncommitted, for review) |
 | `boilersync templates init [REPO_URL] [--no-input]` | Clone a template source repository into the cache |
 | `boilersync templates list [--json]` | List cached templates |
 | `boilersync templates sources [--json]` | Show cached source checkouts and duplicate remotes |

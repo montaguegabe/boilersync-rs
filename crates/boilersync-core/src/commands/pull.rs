@@ -18,6 +18,7 @@ use crate::prompt::prompt_or_default;
 use crate::template_config::should_skip_git;
 use crate::template_processor::process_template_directory;
 use crate::template_sources::resolve_source_from_boilersync;
+use crate::variables::declared_input_types;
 
 /// Options for [`pull`].
 #[derive(Debug, Clone, Default)]
@@ -220,6 +221,7 @@ pub fn pull(paths: &Paths, options: PullOptions) -> Result<()> {
     ctx.set_project_names(&names.snake, Some(&names.pretty));
     ctx.set_collected_variables(&names.variables);
 
+    let declared_types = declared_input_types(&inheritance_chain, "variables");
     let count = inheritance_chain.len();
     for (index, template_source) in inheritance_chain.iter().enumerate() {
         if count > 1 {
@@ -238,6 +240,7 @@ pub fn pull(paths: &Paths, options: PullOptions) -> Result<()> {
             &target_dir,
             options.no_input,
             !options.include_starter,
+            &declared_types,
         )?;
     }
 

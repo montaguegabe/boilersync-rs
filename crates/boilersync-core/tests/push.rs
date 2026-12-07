@@ -1,82 +1,127 @@
 mod common;
 
-use boilersync_core::commands::push::{copy_changed_files_to_template, reverse_interpolate_project_files};
+use boilersync_core::commands::push::{
+    PushCandidate, PushDisposition, PushOptions, PushReport, push, report_to_text, reverse_interpolate_project_files,
+};
 use boilersync_core::error::Error;
-use boilersync_core::inheritance::get_template_inheritance_chain;
-use boilersync_core::template_workspace::copy_template_chain_without_interpolation;
 use common::*;
 use serde_json::json;
 
-#[test]
-fn copy_changed_files_routes_parent_owned_files_to_parent_template() {
-    let fx = fixture();
-    fx.write_uncommitted_template("parent", &[("common.txt.boilersync", "parent\n")], None);
-    fx.write_uncommitted_template("child", &[("child.txt.boilersync", "child\n")], Some(json!({"extends": "parent"})));
+fn candidate<'a>(report: &'a PushReport, path: &str) -> &'a PushCandidate {
+    report.files.iter().find(|file| file.path == path).unwrap_or_else(|| panic!("no candidate {path}: {report:?}"))
+}
 
-    let chain = get_template_inheritance_chain(&fx.paths(&fx.root), &fx.template_ref("child")).unwrap();
-    let temp_repo = fx.root.join("diff");
-    std::fs::create_dir_all(&temp_repo).unwrap();
-    let ownership = copy_template_chain_without_interpolation(&chain, &temp_repo).unwrap();
-    assert_eq!(ownership["common.txt"].source_relative_path, "common.txt.boilersync");
-    assert!(ownership["common.txt"].template_dir.ends_with("parent"));
-
-    commit_template_repo(&temp_repo);
-    write(&temp_repo.join("common.txt"), "updated parent\n");
-    git(&temp_repo, &["add", "-A"]);
-    git(&temp_repo, &["commit", "-q", "-m", "update common"]);
-
-    let (updated, repos) = copy_changed_files_to_template(&temp_repo, &ownership, chain.last().unwrap(), &[]).unwrap();
-    assert_eq!(updated, ["common.txt"]);
-    assert_eq!(read(&fx.repo_dir().join("parent/common.txt.boilersync")), "updated parent\n");
-    assert!(!fx.repo_dir().join("child/common.txt.boilersync").exists());
-    assert_eq!(repos.into_iter().collect::<Vec<_>>(), [fx.repo_dir()]);
+/// A parent/child chain and a project generated from the child, with one
+/// parent-owned file changed, one new file and one deleted file.
+fn drifted_project(fx: &Fixture) -> std::path::PathBuf {
+    fx.write_template("parent", &[("common.txt.boilersync", "parent $${name_snake}\n")], None);
+    fx.write_template(
+        "child",
+        &[("child.txt.boilersync", "child\n"), ("notes.starter.md", "edit me\n")],
+        Some(json!({"extends": fx.template_ref("parent"), "skip_git": true})),
+    );
+    let target = fx.root.join("project");
+    fx.init_project("child", &target, json!({"name_snake": "demo_project"}));
+    write(&target.join("common.txt"), "updated demo_project\n");
+    write(&target.join("docs/guide.md"), "new guide for demo_project\n");
+    write(&target.join("notes.md"), "my notes\n");
+    std::fs::remove_file(target.join("child.txt")).unwrap();
+    target
 }
 
 #[test]
-fn copy_changed_files_refuses_block_based_round_trip() {
+fn push_without_a_selection_only_reports_candidates() {
     let fx = fixture();
-    fx.write_uncommitted_template("parent", &[("README.md.boilersync", "Parent heading\n")], None);
-    fx.write_uncommitted_template(
+    let target = drifted_project(&fx);
+    let report = push(&fx.paths(&target), &PushOptions::default()).unwrap();
+    assert!(report.dry_run);
+    assert!(report.template_repos.is_empty());
+
+    let common = candidate(&report, "common.txt");
+    assert_eq!(common.disposition, PushDisposition::Candidate);
+    assert_eq!(common.change, "modified");
+    assert_eq!(common.template_file, "common.txt.boilersync");
+    assert!(common.template_ref.ends_with("#parent"), "{}", common.template_ref);
+
+    let guide = candidate(&report, "docs/guide.md");
+    assert_eq!(guide.disposition, PushDisposition::Candidate);
+    assert_eq!(guide.change, "added");
+    assert!(guide.template_ref.ends_with("#child"), "new files belong to the leaf template");
+
+    assert_eq!(candidate(&report, "notes.md").disposition, PushDisposition::Starter);
+    assert_eq!(candidate(&report, "child.txt").disposition, PushDisposition::Deleted);
+    assert_eq!(read(&fx.repo_dir().join("parent/common.txt.boilersync")), "parent $${name_snake}\n");
+
+    let text = report_to_text(&report);
+    assert!(text.contains("Nothing was written"), "{text}");
+    assert!(text.contains("modified common.txt -> common.txt.boilersync"), "{text}");
+}
+
+#[test]
+fn push_files_writes_the_named_files_into_their_owning_templates() {
+    let fx = fixture();
+    let target = drifted_project(&fx);
+    let options = PushOptions { files: vec!["common.txt".into(), "notes.md".into()], ..PushOptions::default() };
+    let report = push(&fx.paths(&target), &options).unwrap();
+    assert!(!report.dry_run);
+    assert_eq!(report.pushed().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["common.txt", "notes.md"]);
+    assert_eq!(report.template_repos, [fx.repo_dir()]);
+    // Reverse interpolation restored the placeholder; the parent owns the file.
+    assert_eq!(read(&fx.repo_dir().join("parent/common.txt.boilersync")), "updated $${name_snake}\n");
+    assert!(!fx.repo_dir().join("child/common.txt.boilersync").exists());
+    // An explicitly named starter-derived file goes back to its starter source.
+    assert_eq!(read(&fx.repo_dir().join("child/notes.starter.md")), "my notes\n");
+    assert!(!fx.repo_dir().join("child/docs/guide.md").exists(), "unselected files stay put");
+    // The template checkout now shows the change for review.
+    assert!(git(&fx.repo_dir(), &["status", "--porcelain"]).contains("parent/common.txt.boilersync"));
+
+    let err = push(&fx.paths(&target), &PushOptions { files: vec!["unchanged.txt".into()], ..Default::default() })
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("nothing to push"), "{err}");
+    let err = push(&fx.paths(&target), &PushOptions { files: vec!["child.txt".into()], ..Default::default() })
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("deletions are never pushed"), "{err}");
+}
+
+#[test]
+fn push_all_skips_starter_and_deleted_files_unless_asked() {
+    let fx = fixture();
+    let target = drifted_project(&fx);
+    let report = push(&fx.paths(&target), &PushOptions { all: true, ..Default::default() }).unwrap();
+    assert_eq!(report.pushed().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["common.txt", "docs/guide.md"]);
+    assert_eq!(read(&fx.repo_dir().join("child/docs/guide.md")), "new guide for $${name_snake}\n");
+    assert!(fx.repo_dir().join("child/child.txt.boilersync").exists(), "deletions are not pushed");
+    assert_eq!(read(&fx.repo_dir().join("child/notes.starter.md")), "edit me\n");
+
+    let report =
+        push(&fx.paths(&target), &PushOptions { all: true, include_starter: true, ..Default::default() }).unwrap();
+    assert_eq!(read(&fx.repo_dir().join("child/notes.starter.md")), "my notes\n");
+    assert!(report.pushed().any(|f| f.path == "notes.md"));
+}
+
+#[test]
+fn push_refuses_block_based_sources_and_reports_them() {
+    let fx = fixture();
+    fx.write_template("parent", &[("README.md.boilersync", "Parent heading\n")], None);
+    fx.write_template(
         "child",
         &[("README.md.boilersync", "$${% block readme %}\n$${ super() }\nChild extra\n$${% endblock %}\n")],
-        Some(json!({"extends": "parent"})),
+        Some(json!({"extends": fx.template_ref("parent"), "skip_git": true})),
     );
-    let chain = get_template_inheritance_chain(&fx.paths(&fx.root), &fx.template_ref("child")).unwrap();
-    let temp_repo = fx.root.join("diff-blocks");
-    std::fs::create_dir_all(&temp_repo).unwrap();
-    let ownership = copy_template_chain_without_interpolation(&chain, &temp_repo).unwrap();
-    commit_template_repo(&temp_repo);
-    write(&temp_repo.join("README.md"), "Flattened output\n");
-    git(&temp_repo, &["add", "-A"]);
-    git(&temp_repo, &["commit", "-q", "-m", "flattened change"]);
+    let target = fx.root.join("project");
+    fx.init_project("child", &target, json!({"name_snake": "demo"}));
+    write(&target.join("README.md"), "Flattened output\n");
 
-    match copy_changed_files_to_template(&temp_repo, &ownership, chain.last().unwrap(), &[]) {
-        Err(Error::Runtime(message)) => {
-            assert!(message.contains("Refusing to push files derived from block-based"), "{message}")
-        }
+    let report = push(&fx.paths(&target), &PushOptions::default()).unwrap();
+    assert_eq!(candidate(&report, "README.md").disposition, PushDisposition::Blocked);
+    let report = push(&fx.paths(&target), &PushOptions { all: true, ..Default::default() }).unwrap();
+    assert!(report.pushed().next().is_none());
+    match push(&fx.paths(&target), &PushOptions { files: vec!["README.md".into()], ..Default::default() }) {
+        Err(Error::Runtime(message)) => assert!(message.contains("block inheritance"), "{message}"),
         other => panic!("expected runtime error, got {other:?}"),
     }
-}
-
-#[test]
-fn new_files_go_to_the_leaf_template_and_deleted_files_are_skipped() {
-    let fx = fixture();
-    fx.write_uncommitted_template("parent", &[("common.txt", "parent\n")], None);
-    fx.write_uncommitted_template("child", &[("child.txt", "child\n")], Some(json!({"extends": "parent"})));
-    let chain = get_template_inheritance_chain(&fx.paths(&fx.root), &fx.template_ref("child")).unwrap();
-    let temp_repo = fx.root.join("diff-new");
-    std::fs::create_dir_all(&temp_repo).unwrap();
-    let ownership = copy_template_chain_without_interpolation(&chain, &temp_repo).unwrap();
-    commit_template_repo(&temp_repo);
-    write(&temp_repo.join("docs/guide.md"), "new\n");
-    std::fs::remove_file(temp_repo.join("child.txt")).unwrap();
-    git(&temp_repo, &["add", "-A"]);
-    git(&temp_repo, &["commit", "-q", "-m", "add and delete"]);
-
-    let (updated, _) = copy_changed_files_to_template(&temp_repo, &ownership, chain.last().unwrap(), &[]).unwrap();
-    assert_eq!(updated, ["docs/guide.md"]);
-    assert_eq!(read(&fx.repo_dir().join("child/docs/guide.md")), "new\n");
-    assert!(fx.repo_dir().join("child/child.txt").exists());
 }
 
 #[test]

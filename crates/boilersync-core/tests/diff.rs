@@ -128,8 +128,15 @@ fn starter_files_are_excluded_by_default_and_included_on_request() {
 
     let default = run_diff(&fx, &target, OutputMode::NameStatus, false, false, false);
     assert!(default.contains("No divergence from template."), "{default}");
+    assert!(
+        default.contains("Not shown: 1 file(s) derived from .starter template files also differ (README.md)"),
+        "{default}"
+    );
+    let json = run_diff_json(&fx, &target, false, false);
+    assert_eq!(json["projects"][0]["hidden_starter_files"], json!(["README.md"]));
     let included = run_diff(&fx, &target, OutputMode::NameStatus, true, false, false);
     assert!(included.contains("M\tREADME.md"), "{included}");
+    assert!(!included.contains("Not shown"), "{included}");
 }
 
 #[test]

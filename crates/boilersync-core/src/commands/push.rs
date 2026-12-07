@@ -1,14 +1,20 @@
-//! `boilersync push`: review project changes against the raw template chain in
-//! a scratch git repository, then copy committed changes back into the
-//! owning template directories.
+//! `boilersync push`: copy project changes back into the owning template
+//! sources.
+//!
+//! The project is reverse-interpolated (values become `$${...}` placeholders
+//! again) and compared with the raw template chain in a scratch repository.
+//! Without a selection the command only reports what could be pushed; with
+//! `--files` or `--all` it writes the chosen files into the template checkouts
+//! in the cache and leaves them uncommitted there for review. Nothing here
+//! prompts or opens another program, so agents can drive the whole flow.
 
 use std::collections::BTreeSet;
-use std::io::BufRead;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use regex::Regex;
+use serde::Serialize;
 
+use crate::comparison::is_starter_source_path;
 use crate::error::{Error, Result};
 use crate::file_ignores::copy_project_files_to_directory;
 use crate::fsx;
@@ -156,131 +162,140 @@ fn ownership_or_leaf(ownership_map: &OwnershipMap, leaf: &TemplateSource, file_p
     })
 }
 
-/// Files changed between the scratch repo's first commit and HEAD, plus any
-/// explicitly added files.
-fn changed_files_in_scratch_repo(temp_repo_dir: &Path, files_to_add: &[String]) -> Result<Vec<String>> {
-    let roots = git::git(temp_repo_dir, &["rev-list", "--max-parents=0", "HEAD"])?;
-    let initial = roots.lines().last().unwrap_or("").trim().to_string();
-    let head = git::head_commit(temp_repo_dir)?;
-    let mut changed: Vec<String> = if initial.is_empty() || initial == head {
-        println!("📝 Only initial commit found, checking for any committed files...");
-        git::git(temp_repo_dir, &["ls-tree", "-r", "--name-only", "HEAD"])?.lines().map(str::to_string).collect()
+/// What `push` does with a file, or why it leaves it alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PushDisposition {
+    /// Written into the template source.
+    Pushed,
+    /// Would be written with `--all` or `--files`.
+    Candidate,
+    /// Derived from a `.starter` file; pushed only with `--include-starter`
+    /// or when named explicitly.
+    Starter,
+    /// The template source uses block inheritance, which cannot be
+    /// reconstructed from rendered output.
+    Blocked,
+    /// The project deleted a template file; deletions are never pushed.
+    Deleted,
+}
+
+/// One project file that differs from the raw template chain.
+#[derive(Debug, Clone, Serialize)]
+pub struct PushCandidate {
+    /// Project-relative path (after reverse interpolation).
+    pub path: String,
+    /// `added` (not in the template yet) or `modified`.
+    pub change: String,
+    pub template_ref: String,
+    pub template_repo: PathBuf,
+    /// Destination relative to the template directory (keeps `.boilersync`
+    /// and `.starter` suffixes).
+    pub template_file: String,
+    pub disposition: PushDisposition,
+}
+
+/// The outcome of a push run.
+#[derive(Debug, Clone, Serialize)]
+pub struct PushReport {
+    pub template_ref: String,
+    /// True when nothing was selected, so nothing was written.
+    pub dry_run: bool,
+    pub files: Vec<PushCandidate>,
+    /// Template checkouts that now hold uncommitted changes.
+    pub template_repos: Vec<PathBuf>,
+}
+
+impl PushReport {
+    pub fn pushed(&self) -> impl Iterator<Item = &PushCandidate> {
+        self.files.iter().filter(|file| file.disposition == PushDisposition::Pushed)
+    }
+}
+
+/// Options for [`push`].
+#[derive(Debug, Clone, Default)]
+pub struct PushOptions {
+    /// Project-relative files to push (changed or new). Selecting a file
+    /// explicitly pushes it even when it derives from a `.starter` file.
+    pub files: Vec<String>,
+    /// Push every changed file that is not starter-derived or blocked.
+    pub all: bool,
+    /// With `--all`, also push starter-derived files.
+    pub include_starter: bool,
+}
+
+fn scratch_dir_for(project_dir: &Path) -> PathBuf {
+    std::env::temp_dir().join(format!("boilersync-push-{}", fsx::path_hash(&fsx::resolve(project_dir))))
+}
+
+fn classify(entry: &git::DiffEntry, ownership_map: &OwnershipMap, leaf: &TemplateSource) -> PushCandidate {
+    let ownership = ownership_or_leaf(ownership_map, leaf, &entry.path);
+    let source_file = ownership.template_dir.join(&ownership.source_relative_path);
+    let disposition = if entry.status.starts_with('D') {
+        PushDisposition::Deleted
+    } else if source_file.exists() && template_file_contains_block_syntax(&source_file) {
+        PushDisposition::Blocked
+    } else if is_starter_source_path(&ownership.source_relative_path) {
+        PushDisposition::Starter
     } else {
-        git::git(temp_repo_dir, &["diff", "--no-renames", "--name-only", &initial, &head])?
-            .lines()
-            .map(str::to_string)
-            .collect()
+        PushDisposition::Candidate
     };
-    for file in files_to_add {
-        if !changed.contains(file) {
-            changed.push(file.clone());
-        }
+    PushCandidate {
+        path: entry.path.clone(),
+        change: if ownership_map.contains_key(&entry.path) { "modified".to_string() } else { "added".to_string() },
+        template_ref: ownership.template_ref,
+        template_repo: ownership.template_repo_dir,
+        template_file: ownership.source_relative_path,
+        disposition,
     }
-    Ok(changed)
 }
 
-/// Copy committed changes from the scratch repo back into the owning template
-/// directories. Returns the updated files and the affected template repos.
-pub fn copy_changed_files_to_template(
-    temp_repo_dir: &Path,
-    ownership_map: &OwnershipMap,
-    leaf_template_source: &TemplateSource,
-    files_to_add: &[String],
-) -> Result<(Vec<String>, BTreeSet<PathBuf>)> {
-    let changed_files = changed_files_in_scratch_repo(temp_repo_dir, files_to_add)?;
-    if changed_files.is_empty() {
-        println!("📝 No committed changes detected.");
-        return Ok((Vec::new(), BTreeSet::new()));
-    }
-
-    println!("📋 Found {} file(s) to process:", changed_files.len());
-    for file in &changed_files {
-        if files_to_add.contains(file) {
-            println!("  • {file} (added to template)");
-        } else {
-            println!("  • {file}");
+/// Decide which candidates are written. Explicit `--files` must each name a
+/// changed file and may not name a blocked or deleted one.
+fn select(files: &mut [PushCandidate], options: &PushOptions) -> Result<()> {
+    if !options.files.is_empty() {
+        for wanted in &options.files {
+            let wanted = wanted.trim_matches('/');
+            let Some(file) = files.iter_mut().find(|file| file.path == wanted) else {
+                return Err(Error::Invalid(format!(
+                    "'{wanted}' does not differ from the template (or is not a project file), so there is nothing to push."
+                )));
+            };
+            match file.disposition {
+                PushDisposition::Blocked => {
+                    return Err(Error::Runtime(format!(
+                        "Refusing to push '{wanted}': its template source {} uses block inheritance, which Boilersync cannot reconstruct from rendered output.",
+                        file.template_file
+                    )));
+                }
+                PushDisposition::Deleted => {
+                    return Err(Error::Invalid(format!(
+                        "'{wanted}' was deleted from the project; deletions are never pushed to a template."
+                    )));
+                }
+                _ => file.disposition = PushDisposition::Pushed,
+            }
         }
+        return Ok(());
     }
-
-    let mut blocked = Vec::new();
-    for file in &changed_files {
-        if !temp_repo_dir.join(file).exists() {
-            continue;
+    if options.all {
+        for file in files.iter_mut() {
+            let push = match file.disposition {
+                PushDisposition::Candidate => true,
+                PushDisposition::Starter => options.include_starter,
+                _ => false,
+            };
+            if push {
+                file.disposition = PushDisposition::Pushed;
+            }
         }
-        let ownership = ownership_or_leaf(ownership_map, leaf_template_source, file);
-        let source_template_file = ownership.template_dir.join(&ownership.source_relative_path);
-        if source_template_file.exists() && template_file_contains_block_syntax(&source_template_file) {
-            blocked.push(format!("- {file} (source: {})", source_template_file.display()));
-        }
-    }
-    if !blocked.is_empty() {
-        return Err(Error::Runtime(format!(
-            "Refusing to push files derived from block-based template sources because Boilersync cannot safely reconstruct the block structure:\n{}",
-            blocked.join("\n")
-        )));
-    }
-
-    let mut updated_files = Vec::new();
-    let mut updated_repos = BTreeSet::new();
-    for file in &changed_files {
-        let source_file = temp_repo_dir.join(file);
-        if !source_file.exists() {
-            println!("⚠️  Skipping deleted file: {file}");
-            continue;
-        }
-        let ownership = ownership_or_leaf(ownership_map, leaf_template_source, file);
-        let final_target = ownership.template_dir.join(&ownership.source_relative_path);
-        fsx::copy_file(&source_file, &final_target)?;
-        updated_files.push(file.clone());
-        updated_repos.insert(ownership.template_repo_dir.clone());
-        let action = if files_to_add.contains(file) { "Added to template" } else { "Updated" };
-        println!("✅ {action} ({} -> {}): {file}", ownership.template_ref, ownership.source_relative_path);
-    }
-    Ok((updated_files, updated_repos))
-}
-
-/// Copy extra project files into the scratch repo, preferring an existing
-/// `.boilersync`-suffixed template counterpart as the destination.
-pub fn copy_additional_files_to_temp(root_dir: &Path, temp_dir: &Path, files_to_add: &[String]) -> Result<()> {
-    for file in files_to_add {
-        let source = root_dir.join(file);
-        if !source.exists() {
-            println!("⚠️  File not found in project: {file}");
-            continue;
-        }
-        let boilersync_target = temp_dir.join(format!("{file}.boilersync"));
-        let (target, kind) = if boilersync_target.exists() {
-            (boilersync_target, ".boilersync version")
-        } else {
-            (temp_dir.join(file), "regular file")
-        };
-        fsx::copy_file(&source, &target)?;
-        println!("📋 Copied additional file ({kind}): {file}");
     }
     Ok(())
 }
 
-fn open_in_github_desktop(path: &Path) -> Result<()> {
-    let status = Command::new("github")
-        .arg(path)
-        .status()
-        .map_err(|e| Error::Runtime(format!("Could not run the GitHub Desktop command line tool 'github': {e}")))?;
-    if !status.success() {
-        return Err(Error::Runtime(format!("'github {}' exited with {status}", path.display())));
-    }
-    Ok(())
-}
-
-fn wait_for_enter() -> Result<()> {
-    let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line)?;
-    Ok(())
-}
-
-/// Show the project's differences from its template chain in GitHub Desktop,
-/// wait for the user to commit the changes worth keeping, then copy those
-/// committed changes back into the template source repositories.
-pub fn push(paths: &Paths, files_to_add: &[String]) -> Result<()> {
+/// Compare the project with its raw template chain and push the selected
+/// files into the template checkouts. Returns what was found and done.
+pub fn push(paths: &Paths, options: &PushOptions) -> Result<PushReport> {
     let root_dir = paths.root_dir()?;
     let project_context = resolve_project_template_context(paths, &root_dir).map_err(|e| {
         Error::NotFound(format!(
@@ -290,71 +305,102 @@ pub fn push(paths: &Paths, files_to_add: &[String]) -> Result<()> {
     })?;
     let leaf = project_context.leaf_template_source().clone();
     let template_ref = project_context.template_ref.clone();
-
-    println!("🔍 Creating diff for template '{template_ref}'...");
-    let project_temp_dir = std::env::temp_dir()
-        .join(format!("boilersync-diff-{}", fsx::path_hash(&fsx::resolve(&root_dir))))
-        .join("project");
-    fsx::recreate_dir(&project_temp_dir)?;
-
-    println!("📦 Copying fresh template inheritance chain without interpolation...");
     if !leaf.template_dir.exists() {
         return Err(Error::NotFound(format!("Template '{template_ref}' not found at {}", leaf.template_dir.display())));
     }
-    let ownership_map =
-        copy_template_chain_without_interpolation(&project_context.inheritance_chain, &project_temp_dir)?;
 
-    println!("🔧 Setting up git repository...");
-    git::init_scratch_repo(&project_temp_dir)?;
-    git::commit_all(&project_temp_dir, &format!("Fresh template: {template_ref}"))?;
+    let scratch_root = scratch_dir_for(&root_dir);
+    let scratch = scratch_root.join("scratch");
+    fsx::recreate_dir(&scratch)?;
+    let result = compare_and_push(&root_dir, &project_context, &leaf, &template_ref, &scratch, options);
+    let _ = std::fs::remove_dir_all(&scratch_root);
+    result
+}
 
-    println!("📋 Copying current project files...");
-    copy_project_files_to_directory(&root_dir, &project_temp_dir, &[".boilersync", ".git"])?;
-    if !files_to_add.is_empty() {
-        println!("📋 Copying additional files to add to template...");
-        copy_additional_files_to_temp(&root_dir, &project_temp_dir, files_to_add)?;
+fn compare_and_push(
+    root_dir: &Path,
+    project_context: &crate::project_context::ProjectTemplateContext,
+    leaf: &TemplateSource,
+    template_ref: &str,
+    scratch: &Path,
+    options: &PushOptions,
+) -> Result<PushReport> {
+    log::info!("📦 Comparing the project with the raw template chain of '{template_ref}'...");
+    let ownership_map = copy_template_chain_without_interpolation(&project_context.inheritance_chain, scratch)?;
+    git::init_scratch_repo(scratch)?;
+    git::commit_all(scratch, &format!("Fresh template: {template_ref}"))?;
+
+    fsx::clear_dir(scratch, &[".git"])?;
+    copy_project_files_to_directory(root_dir, scratch, &[".boilersync", ".git"])?;
+    let context = project_context.interpolation_context().get_context();
+    reverse_interpolate_project_files(scratch, &context)?;
+    git::git(scratch, &["add", "-A"])?;
+    let entries = git::parse_name_status(&git::git(scratch, &["diff", "--cached", "--name-status", "--no-renames"])?);
+
+    let mut files: Vec<PushCandidate> = entries.iter().map(|entry| classify(entry, &ownership_map, leaf)).collect();
+    select(&mut files, options)?;
+    let dry_run = options.files.is_empty() && !options.all;
+
+    let mut template_repos = BTreeSet::new();
+    for file in files.iter().filter(|file| file.disposition == PushDisposition::Pushed) {
+        let source = scratch.join(&file.path);
+        let destination = leaf_or_owner_dir(&ownership_map, leaf, &file.path).join(&file.template_file);
+        fsx::copy_file(&source, &destination)?;
+        template_repos.insert(file.template_repo.clone());
+        log::info!("✅ Pushed {} -> {} ({})", file.path, file.template_file, file.template_ref);
     }
 
-    println!("🔄 Reverse interpolating project files...");
-    let context = project_context.interpolation_context().get_context();
-    reverse_interpolate_project_files(&project_temp_dir, &context)?;
+    Ok(PushReport {
+        template_ref: template_ref.to_string(),
+        dry_run,
+        files,
+        template_repos: template_repos.into_iter().collect(),
+    })
+}
 
-    println!("🚀 Opening in GitHub Desktop...");
-    open_in_github_desktop(&project_temp_dir)?;
-    println!("📂 Persistent comparison directory: {}", project_temp_dir.display());
-    println!("💡 This directory will be reused for future diffs of this project.");
-    println!("⚠️  IMPORTANT: Please commit any changes you want to push back to the template!");
-    println!("⏳ Press Enter when you're done reviewing and committing changes...");
-    wait_for_enter()?;
+fn leaf_or_owner_dir(ownership_map: &OwnershipMap, leaf: &TemplateSource, path: &str) -> PathBuf {
+    ownership_or_leaf(ownership_map, leaf, path).template_dir
+}
 
-    println!("\n🔄 Performing hard reset to last commit...");
-    match git::git(&project_temp_dir, &["reset", "--hard", "HEAD"]) {
-        Ok(_) => println!("✅ Reset to last commit completed"),
-        Err(err) => {
-            println!("❌ Failed to reset to last commit: {err}");
-            println!("⚠️  Proceeding anyway, but uncommitted changes may be included");
+/// Human-readable report.
+pub fn report_to_text(report: &PushReport) -> String {
+    let mut lines = vec![format!("Template: {}", report.template_ref)];
+    if report.files.is_empty() {
+        lines.push("No differences from the template; nothing to push.".to_string());
+        return lines.join("\n");
+    }
+    lines.push(String::new());
+    for file in &report.files {
+        let note = match file.disposition {
+            PushDisposition::Pushed => "pushed",
+            PushDisposition::Candidate => "can be pushed",
+            PushDisposition::Starter => "starter-derived; push with --files or --all --include-starter",
+            PushDisposition::Blocked => "blocked: template uses block inheritance",
+            PushDisposition::Deleted => "deleted in the project; deletions are not pushed",
+        };
+        lines.push(format!("{} {} -> {} [{}] ({note})", file.change, file.path, file.template_file, file.template_ref));
+    }
+    if report.dry_run {
+        lines.push(String::new());
+        lines.push(
+            "Nothing was written. Re-run with --files PATH (repeatable) to push chosen files, or --all for every candidate."
+                .to_string(),
+        );
+    } else if report.template_repos.is_empty() {
+        lines.push(String::new());
+        lines.push("Nothing matched the selection; no template files were written.".to_string());
+    } else {
+        lines.push(String::new());
+        lines.push("Template checkouts with uncommitted changes to review, commit and push:".to_string());
+        for repo in &report.template_repos {
+            lines.push(format!("  git -C {} status --short", repo.display()));
         }
     }
+    lines.join("\n")
+}
 
-    println!("\n🔄 Processing committed changes to update template...");
-    let (updated_files, updated_repos) =
-        copy_changed_files_to_template(&project_temp_dir, &ownership_map, &leaf, files_to_add)?;
-    if updated_files.is_empty() {
-        println!("\n📝 No files were updated in the template.");
-        return Ok(());
-    }
-    println!("\n✅ Successfully updated {} file(s) in template '{template_ref}':", updated_files.len());
-    for file in &updated_files {
-        println!("  • {file}");
-    }
-    for repo_dir in &updated_repos {
-        println!("\n📁 Updated template repository: {}", repo_dir.display());
-    }
-    for repo_dir in &updated_repos {
-        println!("🚀 Opening template source repository in GitHub Desktop: {}", repo_dir.display());
-        open_in_github_desktop(repo_dir)?;
-    }
-    Ok(())
+pub fn report_to_json(report: &PushReport) -> Result<String> {
+    Ok(serde_json::to_string_pretty(report)?)
 }
 
 #[cfg(test)]

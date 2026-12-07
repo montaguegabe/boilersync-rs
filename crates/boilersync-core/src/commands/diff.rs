@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::comparison::{DiffMode, build_comparison_workspace, diff_entries, git_diff};
+use crate::comparison::{DiffMode, build_comparison_workspace, changed_paths_for, diff_entries, git_diff};
 use crate::error::Result;
 use crate::git::DiffEntry;
 use crate::paths::{METADATA_FILENAME, Paths, children_from_boilersync};
@@ -17,6 +17,9 @@ pub struct ProjectDiff {
     pub comparison_dir: Option<PathBuf>,
     pub entries: Vec<DiffEntry>,
     pub output: String,
+    /// Files derived from `.starter` template files that differ but are not
+    /// shown because `--include-starter` was not given.
+    pub hidden_starter_files: Vec<String>,
     pub error: Option<String>,
 }
 
@@ -79,12 +82,14 @@ pub fn create_project_diff(
     let comparison = build_comparison_workspace(paths, project_dir)?;
     let entries = diff_entries(&comparison, include_starter)?;
     let output = git_diff(&comparison, include_starter, mode)?;
+    let hidden_starter_files = changed_paths_for(&comparison, include_starter)?.hidden_starter;
     Ok(ProjectDiff {
         project_dir: project_dir.to_path_buf(),
         template_ref: Some(comparison.template_ref),
         comparison_dir: Some(comparison.comparison_dir),
         entries,
         output,
+        hidden_starter_files,
         error: None,
     })
 }
@@ -103,6 +108,7 @@ pub fn create_diffs(paths: &Paths, root_dir: &Path, options: &DiffOptions, mode:
                 comparison_dir: None,
                 entries: Vec::new(),
                 output: String::new(),
+                hidden_starter_files: Vec::new(),
                 error: Some(error.to_string()),
             }),
         }
@@ -120,11 +126,25 @@ pub fn results_to_json(results: &[ProjectDiff], include_starter: bool) -> Result
                 "comparison_dir": result.comparison_dir,
                 "changed_count": result.entries.len(),
                 "changed_files": result.entries,
+                "hidden_starter_files": result.hidden_starter_files,
                 "error": result.error,
             })
         })
         .collect();
     Ok(serde_json::to_string_pretty(&serde_json::json!({"include_starter": include_starter, "projects": projects}))?)
+}
+
+/// A trailing line naming the starter-derived files a diff left out, so the
+/// `.starter` rule is visible instead of silently hiding drift.
+fn starter_note(hidden: &[String]) -> String {
+    if hidden.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\nNot shown: {} file(s) derived from .starter template files also differ ({}). Pass --include-starter to see them.",
+        hidden.len(),
+        hidden.join(", ")
+    )
 }
 
 pub fn results_to_text(results: &[ProjectDiff]) -> String {
@@ -135,14 +155,15 @@ pub fn results_to_text(results: &[ProjectDiff]) -> String {
             if let Some(error) = &result.error {
                 return format!("{header}\nError: {error}");
             }
+            let starter_note = starter_note(&result.hidden_starter_files);
             if result.output.trim().is_empty() {
-                return format!("{header}\nNo divergence from template.");
+                return format!("{header}\nNo divergence from template.{starter_note}");
             }
             format!(
-                "{header}\nTemplate: {}\nComparison directory: {}\n{}",
+                "{header}\nTemplate: {}\nComparison directory: {}\n{}{starter_note}",
                 result.template_ref.as_deref().unwrap_or(""),
                 result.comparison_dir.as_deref().map(|p| p.display().to_string()).unwrap_or_default(),
-                result.output
+                result.output.trim_end_matches('\n')
             )
         })
         .collect::<Vec<_>>()

@@ -9,7 +9,7 @@ use boilersync_core::commands::pull::{PullOptions, pull};
 use boilersync_core::commands::pull_proposal::{
     ProposalOptions, apply_patch_file, apply_proposed_file, create_pull_proposal, proposal_to_json, proposal_to_text,
 };
-use boilersync_core::commands::push::push;
+use boilersync_core::commands::push::{PushOptions, push, report_to_json, report_to_text};
 use boilersync_core::commands::skills::{SkillsInstallOptions, install_skills};
 use boilersync_core::commands::templates::{
     get_template_details, init_templates, list_local_templates, list_template_sources,
@@ -61,13 +61,12 @@ pub enum Command {
     /// Create and apply reviewable Boilersync pull proposals.
     #[command(subcommand)]
     PullProposal(PullProposalCommand),
-    /// Show differences between the project and its template, then copy
-    /// committed changes back to the template repo.
+    /// Copy project changes back into the template source checkouts.
     ///
-    /// Creates a temporary directory with a fresh template initialization,
-    /// copies the current project files over it and opens the result in
-    /// GitHub Desktop. Only changes committed there are copied back to the
-    /// template source repository.
+    /// The project is reverse-interpolated and compared with the raw template
+    /// chain. Without --files or --all the command only lists what could be
+    /// pushed. Pushed files land uncommitted in the template checkouts under
+    /// the template cache, ready to review, commit and push with git.
     Push(PushArgs),
     /// Manage local template source cache configuration and setup.
     #[command(subcommand)]
@@ -158,9 +157,19 @@ pub enum PullProposalCommand {
 
 #[derive(Args, Debug)]
 pub struct PushArgs {
-    /// Additional files to add to the template (can be used multiple times).
-    #[arg(long = "add-files", value_name = "FILE")]
-    pub add_files: Vec<String>,
+    /// Project file to push, changed or new (can be used multiple times).
+    /// Naming a file pushes it even when it derives from a .starter file.
+    #[arg(long = "files", visible_alias = "file", alias = "add-files", value_name = "PATH")]
+    pub files: Vec<String>,
+    /// Push every changed file except starter-derived and blocked ones.
+    #[arg(long)]
+    pub all: bool,
+    /// With --all, also push files derived from .starter template files.
+    #[arg(long = "include-starter")]
+    pub include_starter: bool,
+    /// Emit JSON output.
+    #[arg(long = "json")]
+    pub json_output: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -255,6 +264,7 @@ pub fn run(cli: &Cli) -> Result<Outcome> {
                 options: none_if_empty(parse_key_value_options(&args.runtime_options)?),
                 no_input: args.no_input,
                 monorepo: args.monorepo,
+                text_values: true,
                 ..InitOptions::new()
             };
             init(&paths, &args.template_ref, paths.cwd(), &options)?;
@@ -320,7 +330,17 @@ pub fn run(cli: &Cli) -> Result<Outcome> {
                 println!("Applied patch: {}", patch_path.display());
             }
         },
-        Command::Push(args) => push(&paths, &args.add_files)?,
+        Command::Push(args) => {
+            let report = push(
+                &paths,
+                &PushOptions { files: args.files.clone(), all: args.all, include_starter: args.include_starter },
+            )?;
+            if args.json_output {
+                println!("{}", report_to_json(&report)?);
+            } else {
+                println!("{}", report_to_text(&report));
+            }
+        }
         Command::Templates(command) => run_templates(&paths, command)?,
         Command::Skills(SkillsCommand::Install { dev, source, skills }) => {
             install_skills(

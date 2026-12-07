@@ -103,7 +103,7 @@ Every file in the template directory is rendered except `template.json` itself, 
   - Object form:
     - `label` or `prompt`: display label
     - `description`: help text
-    - `type`: field type (`string`, `boolean`, etc.)
+    - `type`: field type: `string`, `boolean`, `integer` or `number`. Text given with `--var` / `--option` or typed at a prompt is converted to the declared type and rejected when it does not fit (`--var with_ci=yes` is `true`, `--var description=no` stays the text `no`). Inputs without a declared type keep the historical guess from the spelling: `true`/`yes`/`on`/`1` and `false`/`no`/`off`/`0` become booleans, numeric text becomes a number, anything else stays text.
     - `required`: boolean
     - `default`: default value (implicitly makes `required: false` unless overridden)
     - `choices` (or `options` / `enum`): allowed values
