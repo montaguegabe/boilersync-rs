@@ -37,6 +37,66 @@ pub struct PullOptions {
     pub target_dir: Option<PathBuf>,
     /// Also pull registered child projects.
     pub recursive: bool,
+    /// Initialize the git repository but leave the initial commit to the
+    /// caller (`init` commits once its hooks and children have run).
+    pub defer_initial_commit: bool,
+}
+
+const NESTED_CHILDREN_COMMENT: &str = "# Child projects that are git repositories of their own (see .boilersync)";
+
+/// Make sure the parent's `.gitignore` covers each nested child repository.
+fn ignore_nested_children(target_dir: &Path, nested: &[String]) -> Result<()> {
+    let gitignore = target_dir.join(".gitignore");
+    let existing = if gitignore.exists() {
+        std::fs::read_to_string(&gitignore).map_err(|e| Error::io(&gitignore, e))?
+    } else {
+        String::new()
+    };
+    let missing: Vec<String> =
+        nested.iter().map(|child| format!("/{child}/")).filter(|line| !existing.lines().any(|l| l == line)).collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut text = existing;
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text.push_str(NESTED_CHILDREN_COMMENT);
+    text.push('\n');
+    for line in missing {
+        text.push_str(&line);
+        text.push('\n');
+    }
+    std::fs::write(&gitignore, text).map_err(|e| Error::io(&gitignore, e))
+}
+
+/// Make the project's initial commit. Child projects that are git
+/// repositories of their own cannot be part of the parent's history (and
+/// boilersync never records gitlinks), so they are added to the parent's
+/// `.gitignore` and left out of the commit.
+pub fn commit_initial(target_dir: &Path, template_ref: &str) -> Result<()> {
+    let nested: Vec<String> = children_from_boilersync(&target_dir.join(METADATA_FILENAME))
+        .into_iter()
+        .filter(|child| child.join(".git").exists())
+        .filter_map(|child| child.strip_prefix(target_dir).ok().map(fsx::posix))
+        .collect();
+    ignore_nested_children(target_dir, &nested)?;
+    git::git(target_dir, &["add", "--", "."])?;
+    git::git(
+        target_dir,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            &format!("Initial commit from template '{template_ref}'"),
+        ],
+    )?;
+    Ok(())
 }
 
 /// True when the directory is not a git repository or has no uncommitted
@@ -218,19 +278,12 @@ pub fn pull(paths: &Paths, options: PullOptions) -> Result<()> {
     if options.include_starter && !should_skip_git(&inheritance_chain) && !target_dir.join(".git").exists() {
         log::info!("\n🔧 Initializing git repository...");
         git::git(&target_dir, &["init", "-q"])?;
-        git::git(&target_dir, &["add", "."])?;
-        git::git(
-            &target_dir,
-            &[
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "-q",
-                "-m",
-                &format!("Initial commit from template '{leaf_template_ref}'"),
-            ],
-        )?;
-        log::info!("✅ Git repository initialized and all changes committed");
+        if options.defer_initial_commit {
+            log::info!("✅ Git repository initialized");
+        } else {
+            commit_initial(&target_dir, &leaf_template_ref)?;
+            log::info!("✅ Git repository initialized and all changes committed");
+        }
     }
 
     if options.recursive {

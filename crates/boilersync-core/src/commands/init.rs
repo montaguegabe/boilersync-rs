@@ -6,7 +6,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use crate::commands::pull::{PullOptions, pull};
+use crate::commands::pull::{PullOptions, commit_initial, pull};
 use crate::conditions::{evaluate_condition, truthy};
 use crate::error::{Error, Result};
 use crate::fsx;
@@ -245,6 +245,11 @@ pub fn init(paths: &Paths, template_ref: &str, target_dir: &Path, options: &Init
     let inheritance_chain = get_template_inheritance_chain(paths, template_ref)?;
     let mut runtime_config = merge_runtime_config(&inheritance_chain)?;
 
+    // When the pull creates the project's git repository, the initial commit
+    // waits until hooks and child templates have run, so everything they
+    // produce (a CLAUDE.md symlink, child registrations) is in that commit
+    // and the project starts clean.
+    let creates_repo = !target_dir.join(".git").exists();
     pull(
         paths,
         PullOptions {
@@ -255,6 +260,7 @@ pub fn init(paths: &Paths, template_ref: &str, target_dir: &Path, options: &Init
             no_input: options.no_input,
             target_dir: Some(target_dir.to_path_buf()),
             recursive: false,
+            defer_initial_commit: true,
         },
     )?;
 
@@ -358,6 +364,11 @@ pub fn init(paths: &Paths, template_ref: &str, target_dir: &Path, options: &Init
 
     if options.run_hooks {
         run_hooks(&runtime_config.post_init, "post_init", target_dir, &runtime_context)?;
+    }
+    if creates_repo && target_dir.join(".git").exists() {
+        let leaf = inheritance_chain.last().expect("chain is never empty");
+        commit_initial(target_dir, &leaf.ref_)?;
+        log::info!("✅ All changes committed");
     }
     Ok(())
 }

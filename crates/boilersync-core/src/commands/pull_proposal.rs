@@ -77,6 +77,7 @@ pub fn create_pull_proposal(
             no_input: true,
             target_dir: Some(proposal_dir.clone()),
             recursive: options.include_children,
+            defer_initial_commit: false,
         },
     )?;
     git::git(&proposal_dir, &["add", "-N", "-A"])?;

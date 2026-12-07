@@ -99,6 +99,74 @@ fn init_with_children_and_hooks() {
 }
 
 #[test]
+fn init_commits_after_hooks_and_children_so_the_project_starts_clean() {
+    let fx = fixture();
+    let identity = "git config user.name Tests && git config user.email tests@example.invalid";
+    fx.write_template(
+        "committed-template",
+        &[("README.md", "readme\n"), ("AGENTS.md", "agents\n")],
+        Some(json!({
+            "children": [{"template": fx.template_ref("nested-child"), "path": "nested"}],
+            "hooks": {
+                // The repository exists before pre_init, so hooks may configure it.
+                "pre_init": [{"run": identity}],
+                "post_init": [{"id": "claude-md-symlink", "run": "ln -sfn AGENTS.md CLAUDE.md"}]
+            }
+        })),
+    );
+    fx.write_template(
+        "nested-child",
+        &[("child.txt", "child\n")],
+        Some(json!({"hooks": {"pre_init": [{"run": identity}]}})),
+    );
+
+    let target = fx.root.join("project");
+    fx.init_project("committed-template", &target, json!({"name_snake": "demo"}));
+
+    assert!(target.join("CLAUDE.md").is_symlink());
+    assert!(target.join("nested/.git").is_dir(), "the child is its own repository");
+    assert_eq!(git(&target, &["status", "--porcelain"]), "", "the parent starts clean");
+    assert_eq!(git(&target, &["rev-list", "--count", "HEAD"]), "1");
+    let committed = git(&target, &["ls-files", "--stage"]);
+    assert!(committed.contains("CLAUDE.md"), "{committed}");
+    assert!(committed.contains(".boilersync"), "{committed}");
+    assert!(!committed.contains("160000"), "nested repo is not a gitlink: {committed}");
+    assert!(read(&target.join(".gitignore")).lines().any(|l| l == "/nested/"), "nested repo is ignored by the parent");
+    assert_eq!(git(&target.join("nested"), &["status", "--porcelain"]), "");
+    let data = read_json(&target.join(".boilersync"));
+    assert_eq!(data["children"], json!(["nested"]));
+}
+
+#[test]
+fn files_ignored_by_the_template_repository_are_never_rendered() {
+    let fx = fixture();
+    fx.write_template(
+        "leaky",
+        &[("README.md", "readme\n"), (".gitignore", "*.env\n")],
+        Some(json!({"skip_git": true})),
+    );
+    write(&fx.repo_dir().join(".gitignore"), "secrets/\n");
+    commit_template_repo(&fx.repo_dir());
+    // Untracked, ignored files in the checkout: a credentials file matched by
+    // the template's own .gitignore, one matched by the repo's, and Finder
+    // metadata.
+    write(&fx.repo_dir().join("leaky/deploy.env"), "TOKEN=secret\n");
+    write(&fx.repo_dir().join("leaky/secrets/key.pem"), "key\n");
+    write(&fx.repo_dir().join("leaky/.DS_Store"), "junk");
+    write(&fx.repo_dir().join("leaky/kept.txt"), "untracked but not ignored\n");
+
+    let target = fx.root.join("project");
+    fx.init_project("leaky", &target, json!({"name_snake": "demo"}));
+
+    assert!(target.join("README.md").exists());
+    assert!(target.join("kept.txt").exists(), "untracked template files still render");
+    assert_eq!(read(&target.join(".gitignore")), "*.env\n");
+    assert!(!target.join("deploy.env").exists());
+    assert!(!target.join("secrets").exists());
+    assert!(!target.join(".DS_Store").exists());
+}
+
+#[test]
 fn conditional_children_and_hooks_are_skipped_when_false() {
     let fx = fixture();
     fx.write_template(
