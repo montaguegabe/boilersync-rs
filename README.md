@@ -16,10 +16,10 @@ This repository is the Rust implementation of boilersync. It is a successor to t
 The `boilersync` PyPI package ships the prebuilt binary for macOS, Linux and Windows (no Python code runs; Python is only the package manager):
 
 ```bash
-uv tool install --prerelease allow boilersync   # or: pip install --pre boilersync
+uv tool install boilersync   # or: pip install boilersync
 ```
 
-The Rust implementation is currently published as a pre-release (2.0.0b1); the `--prerelease allow` / `--pre` flags opt in to it. Without them `uv tool install boilersync` installs the last Python release.
+Already installed? `uv tool upgrade boilersync` (or `pip install -U boilersync`) moves an existing 1.x install to the Rust binary.
 
 Version 2.0.0 and later is this Rust implementation; 1.x was the retired Python one. With a Rust toolchain:
 
